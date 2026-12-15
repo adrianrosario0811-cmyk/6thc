@@ -1,0 +1,1373 @@
+--[[
+==================================================================
+  Drill City - Simple Potato Auto Farm  (v4)
+==================================================================
+  Per spot: walk -> Soil+E -> Seed+E -> Water+E (to 100%)
+  Existing plants are watered only when below 20%.
+
+  v4 CHANGES
+    1. State-change waits instead of fixed sleeps (waitUntil).
+    2. Each spot is read once per tick; results are passed down.
+    3. Tools are equipped once per task, not re-equipped per loop.
+    4. Tasks run in a fixed route order starting at the nearest spot.
+    5. PathfindingService routes, cached and precomputed between all
+       spot stand points; direct walking is only a fallback.
+    6. Movement on Heartbeat; no Move input once arrived.
+    7. Respawn / teleport: routes dropped, loop replans.
+  Still true: WalkSpeed/JumpPower untouched, normal walking only.
+==================================================================
+]]
+
+local Players            = game:GetService("Players")
+local RunService         = game:GetService("RunService")
+local UserInputService   = game:GetService("UserInputService")
+local Workspace          = game:GetService("Workspace")
+local PathfindingService = game:GetService("PathfindingService")
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+while not Players.LocalPlayer do task.wait() end
+local LP = Players.LocalPlayer
+local genv = (getgenv and getgenv()) or _G
+print("[PotatoFarm] v9 loading...")
+
+if genv.PotatoFarm and type(genv.PotatoFarm.destroy) == "function" then
+	pcall(genv.PotatoFarm.destroy)
+end
+
+--// Config -----------------------------------------------------------
+local Config = {
+	StandOffset     = 2.35,
+	MaxInteractDist = 3.6,
+	ApproachTimeout = 14,
+
+	WaterBelow      = 20,
+	WaterDoneAt     = 99,
+	MaxWaterUses    = 8,
+	WaterGap        = 0.25,   -- minimum gap between water holds on one spot
+	StateTimeout    = 1.6,    -- max wait for a game state to change after an action
+
+	HoldPad         = 0.10,
+	ScanSleep       = 0.35,   -- idle gap between ticks (work ticks don't sleep)
+	UiRefresh       = 0.35,
+
+	StuckSeconds    = 1.1,
+	NudgeSeconds    = 0.40,
+	MaxNudges       = 2,
+
+	AgentRadius     = 2,
+	AgentHeight     = 5,
+	WaypointSpacing = 4,
+
+	IdleSpot        = Vector3.new(-561.9, 0, -45.4),
+	ToggleKey       = Enum.KeyCode.RightControl,
+
+	-- "once": go through PlantSpots in order, then walk back to where you pressed
+	-- Start and turn off. "continuous": the old keep-watering/harvesting loop.
+	Mode = "once",
+	MaintainTick = 0.4,   -- how often the stay-on loop re-reads every plant (seconds)
+	PlantSpots = {
+		Vector3.new(-565.3064575195312, 17.823711395263672, -49.823238372802734),
+		Vector3.new(-565.4126586914062, 17.823711395263672, -47.01306915283203),
+		Vector3.new(-558.2465209960938, 17.823707580566406, -49.69912338256836),
+		Vector3.new(-558.2879028320312, 17.823707580566406, -52.198570251464844),
+	},
+
+	Colors = {
+		bg     = Color3.fromRGB(20, 22, 28),
+		header = Color3.fromRGB(26, 29, 37),
+		card   = Color3.fromRGB(27, 30, 39),
+		sub    = Color3.fromRGB(150, 158, 175),
+		text   = Color3.fromRGB(235, 240, 250),
+		good   = Color3.fromRGB(76, 190, 120),
+		bad    = Color3.fromRGB(226, 84, 84),
+		on     = Color3.fromRGB(46, 160, 95),
+		off    = Color3.fromRGB(52, 58, 72),
+	},
+}
+
+--// State ------------------------------------------------------------
+local State = {
+	Running     = false,
+	Destroyed   = false,
+	Task        = "Idle",
+	Slots       = {},
+	Records     = genv.PotatoFarmRecords or {},
+	Claims      = genv.PotatoFarmClaims or {},
+	Connections = {},
+}
+
+local function savePersist()
+	genv.PotatoFarmRecords = State.Records
+	genv.PotatoFarmClaims  = State.Claims
+end
+savePersist()
+
+local function track(conn)
+	State.Connections[#State.Connections + 1] = conn
+	return conn
+end
+
+local function getChar()
+	local c = LP.Character
+	if not c or not c.Parent then return nil end
+	local h = c:FindFirstChildOfClass("Humanoid")
+	local r = c:FindFirstChild("HumanoidRootPart")
+	if not (h and r) or h.Health <= 0 then return nil end
+	return c, h, r
+end
+
+local function waitChar(timeout)
+	local t0 = os.clock()
+	timeout = timeout or 10
+	while os.clock() - t0 < timeout and not State.Destroyed do
+		local c, h, r = getChar()
+		if c then return c, h, r end
+		task.wait(0.25)
+	end
+	return nil
+end
+
+-- (1) wait for a game state to change instead of sleeping a fixed time
+local function waitUntil(pred, timeout)
+	local t0 = os.clock()
+	while os.clock() - t0 < timeout do
+		if pred() then return true end
+		if not State.Running then return false end
+		RunService.Heartbeat:Wait()
+	end
+	return pred()
+end
+
+local function flatDist(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+--// Inventory (read-only) -------------------------------------------
+local SEED_ORDER = { "Potato Seed", "Tomato Seed", "Cocoa Seed", "Pumpkin Seed" }
+
+local function countTool(name)
+	local n = 0
+	local bp = LP:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, t in ipairs(bp:GetChildren()) do
+			if t:IsA("Tool") and t.Name == name then n = n + 1 end
+		end
+	end
+	local ch = LP.Character
+	if ch then
+		for _, t in ipairs(ch:GetChildren()) do
+			if t:IsA("Tool") and t.Name == name then n = n + 1 end
+		end
+	end
+	return n
+end
+
+local function bestSeed()
+	for _, name in ipairs(SEED_ORDER) do
+		if countTool(name) > 0 then return name end
+	end
+	return nil
+end
+
+-- (3) no-op when the tool is already held
+local function equip(name)
+	local c, h = getChar()
+	if not c then return nil end
+	local held = c:FindFirstChild(name)
+	if held and held:IsA("Tool") then return held end
+	local bp = LP:FindFirstChildOfClass("Backpack")
+	if not bp then return nil end
+	local tool
+	for _, t in ipairs(bp:GetChildren()) do
+		if t:IsA("Tool") and t.Name == name then tool = t break end
+	end
+	if not tool then return nil end
+	pcall(function() h:EquipTool(tool) end)
+	local ok = waitUntil(function()
+		local cc = LP.Character
+		local eq = cc and cc:FindFirstChild(name)
+		return eq ~= nil and eq:IsA("Tool")
+	end, 1.5)
+	return ok and LP.Character:FindFirstChild(name) or nil
+end
+
+--// Spots -----------------------------------------------------------
+local function findBuilding()
+	local map = Workspace:FindFirstChild("Map")
+	map = map and map:FindFirstChild("Map")
+	local buildings = map and map:FindFirstChild("Buildings")
+	return buildings and buildings:FindFirstChild("Gundealerbuilding")
+end
+
+local function spotKey(part)
+	local p = part.Position
+	return string.format("%.1f_%.1f_%.1f", p.X, p.Y, p.Z)
+end
+
+local function collectSpots()
+	local b = findBuilding()
+	local list = {}
+	if not b then return list end
+
+	local planters = {}
+	for _, p in ipairs(b:GetChildren()) do
+		if p:IsA("BasePart") and p.Name == "Planter" then planters[#planters + 1] = p end
+	end
+	table.sort(planters, function(a, b2)
+		if math.abs(a.Position.Z - b2.Position.Z) > 0.5 then return a.Position.Z < b2.Position.Z end
+		return a.Position.X < b2.Position.X
+	end)
+
+	for pi, planter in ipairs(planters) do
+		local slots = {}
+		for _, s in ipairs(planter:GetChildren()) do
+			if s:IsA("BasePart") and (s.Name == "SlotA" or s.Name == "SlotB") then
+				slots[#slots + 1] = s
+			end
+		end
+		table.sort(slots, function(a, b2) return a.Position.Z < b2.Position.Z end)
+		for _, s in ipairs(slots) do
+			local key = spotKey(s)
+			local rec = State.Records[key]
+			if not rec then
+				rec = {}
+				State.Records[key] = rec
+			end
+			list[#list + 1] = {
+				part = s,
+				planter = planter,
+				order = #list + 1,          -- (4) fixed route order
+				label = ("P%d-%s"):format(pi, (s.Name:gsub("Slot", ""))),
+				key = key,
+				rec = rec,
+			}
+		end
+	end
+	return list
+end
+
+local function isOwned(spot) return State.Claims[spot.key] == true end
+
+local function claim(spot)
+	State.Claims[spot.key] = true
+	savePersist()
+end
+
+local function release(spot)
+	State.Claims[spot.key] = nil
+	spot.rec.seed = nil
+	spot.rec.needsFill = nil
+	spot.rec.coolUntil = nil
+	savePersist()
+end
+
+local function readSpot(spot)
+	local part = spot.part
+	local pp = part:FindFirstChild("PlantPrompt")
+	local wp = part:FindFirstChild("WaterPrompt")
+	local hp = part:FindFirstChild("HarvestPrompt")
+	local bb = part:FindFirstChild("Potatos")
+
+	local water, growth
+	if bb and bb:FindFirstChild("Frame") then
+		local f = bb.Frame
+		local wl = f:FindFirstChild("Water")
+		local gl = f:FindFirstChild("Growth")
+		if wl then water = tonumber(tostring(wl.Text):match("(%d+)")) end
+		if gl then growth = tonumber(tostring(gl.Text):match("(%d+)")) end
+	end
+
+	local kind = "unknown"
+	if hp and hp.Enabled and (growth == nil or growth >= 100) then
+		kind = "ripe"   -- harvest prompt on AND growth full: never harvest early
+	elseif wp and wp.Enabled then
+		kind = "plant"
+	elseif pp and pp.Enabled then
+		local obj = tostring(pp.ObjectText)
+		local act = tostring(pp.ActionText):lower()
+		if obj:find("2") or act:find("seed") then kind = "soil" else kind = "empty" end
+	elseif bb and bb.Enabled then
+		kind = "plant"   -- growing, water prompt currently off (e.g. already full)
+	end
+
+	spot.rec.kind = kind
+	spot.rec.water = water
+	spot.rec.growth = growth
+	return { kind = kind, water = water, growth = growth, plantPrompt = pp, waterPrompt = wp, harvestPrompt = hp }
+end
+
+--// Stand points ----------------------------------------------------
+local function rayParams()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { LP.Character }
+	return params
+end
+
+local function rayDown(x, z, refY)
+	local hit = Workspace:Raycast(Vector3.new(x, refY + 6, z), Vector3.new(0, -12, 0), rayParams())
+	return hit and hit.Position.Y or nil
+end
+
+local function hasHeadroom(x, y, z)
+	return Workspace:Raycast(Vector3.new(x, y + 1.0, z), Vector3.new(0, 5.0, 0), rayParams()) == nil
+end
+
+local SpotStand = {}
+
+local function standPoint(spot)
+	if SpotStand[spot.key] then return SpotStand[spot.key] end
+	local s, p = spot.part.Position, spot.planter.Position
+	local out = Vector3.new(s.X - p.X, 0, s.Z - p.Z)
+	if out.Magnitude < 0.05 then out = Vector3.new(0, 0, 1) end
+	out = out.Unit
+
+	local base = Vector3.new(s.X, 0, s.Z)
+	local tries = { out, -out, Vector3.new(-out.Z, 0, out.X), Vector3.new(out.Z, 0, -out.X) }
+	local chosen
+	for _, dir in ipairs(tries) do
+		for _, rad in ipairs({ Config.StandOffset, Config.StandOffset + 0.7 }) do
+			local cand = base + dir * rad
+			local fy = rayDown(cand.X, cand.Z, s.Y)
+			if fy and fy < s.Y - 0.85 and hasHeadroom(cand.X, fy, cand.Z) then
+				chosen = Vector3.new(cand.X, fy, cand.Z)
+				break
+			end
+		end
+		if chosen then break end
+	end
+	if not chosen then
+		local fy = rayDown(base.X, base.Z + Config.StandOffset, s.Y) or 0
+		chosen = Vector3.new(base.X, fy, base.Z + Config.StandOffset)
+	end
+	SpotStand[spot.key] = chosen
+	return chosen
+end
+
+local function idlePoint()
+	local y = rayDown(Config.IdleSpot.X, Config.IdleSpot.Z, 20) or 14.15
+	return Vector3.new(Config.IdleSpot.X, y, Config.IdleSpot.Z)
+end
+
+--// (5) PathfindingService routes: cached + precomputed -------------
+local RouteCache = {}
+local Precomputed = false
+
+local function r1(n) return math.floor(n + 0.5) end
+local function routeKey(a, b)
+	return ("%d,%d,%d>%d,%d,%d"):format(r1(a.X), r1(a.Y), r1(a.Z), r1(b.X), r1(b.Y), r1(b.Z))
+end
+
+local function computeRoute(from, to)
+	local path = PathfindingService:CreatePath({
+		AgentRadius = Config.AgentRadius,
+		AgentHeight = Config.AgentHeight,
+		AgentCanJump = true,
+		AgentCanClimb = false,
+		WaypointSpacing = Config.WaypointSpacing,
+	})
+	local ok = pcall(function() path:ComputeAsync(from, to) end)
+	if not ok or path.Status ~= Enum.PathStatus.Success then return nil end
+	local wps = path:GetWaypoints()
+	local out = {}
+	for i = 2, #wps do   -- first waypoint is where we already stand
+		out[#out + 1] = { pos = wps[i].Position, jump = (wps[i].Action == Enum.PathWaypointAction.Jump) }
+	end
+	if #out == 0 then return nil end
+	return out
+end
+
+local function getRoute(from, to, fresh)
+	local key = routeKey(from, to)
+	if not fresh and RouteCache[key] then return RouteCache[key] end
+	local route = computeRoute(from, to)
+	RouteCache[key] = route or nil
+	return route
+end
+
+-- compute every stand<->stand and stand<->idle route once, in the background
+local function precompute(spots)
+	if Precomputed then return end
+	Precomputed = true
+	task.spawn(function()
+		local nodes = { idlePoint() }
+		for _, s in ipairs(spots) do nodes[#nodes + 1] = standPoint(s) end
+		for i = 1, #nodes do
+			for j = 1, #nodes do
+				if i ~= j and not State.Destroyed then
+					if not RouteCache[routeKey(nodes[i], nodes[j])] then
+						getRoute(nodes[i], nodes[j])
+					end
+					task.wait()
+				end
+			end
+		end
+	end)
+end
+
+--// (6) Movement: Heartbeat, normal walking only --------------------
+local Walker = { goal = nil, sideDir = nil, sideUntil = 0 }
+
+-- The default control script calls Humanoid:Move(0) every render frame. Our input
+-- has to be applied AFTER it and BEFORE physics, so it goes on Stepped and also on a
+-- last-priority render step. (Applying it on Heartbeat is too late and gets overwritten.)
+local function applyMove()
+	if not Walker.goal then return end
+	local _, h, r = getChar()
+	if not h or not r then return end
+	local d = Vector3.new(Walker.goal.X - r.Position.X, 0, Walker.goal.Z - r.Position.Z)
+	if d.Magnitude < 0.8 then return end   -- arrived: send no further input
+	local dir = d.Unit
+	if Walker.sideDir and os.clock() < Walker.sideUntil then dir = Walker.sideDir end
+	h:Move(dir, false)
+end
+track(RunService.Stepped:Connect(applyMove))
+pcall(function()
+	RunService:BindToRenderStep("PotatoFarmMove", Enum.RenderPriority.Last.Value + 1, applyMove)
+end)
+track({ Disconnect = function() pcall(function() RunService:UnbindFromRenderStep("PotatoFarmMove") end) end })
+
+local function stopWalking()
+	Walker.goal = nil
+	Walker.sideDir = nil
+	local _, h = getChar()
+	if h then h:Move(Vector3.zero, false) end
+end
+
+-- walks through points without stopping between them.
+-- returns ok, aborted  (aborted = yieldFn asked us to drop this walk for something more urgent)
+local function followRoute(points, finalPos, budget, yieldFn)
+	local _, _, r0 = getChar()
+	if not r0 then return false end
+	local idx = 1
+	local t0 = os.clock()
+	local lastPos, lastProgress, nudges = r0.Position, t0, 0
+	local lastFrame = r0.Position
+	Walker.sideDir, Walker.sideUntil = nil, 0
+
+	while os.clock() - t0 < budget do
+		if not State.Running then break end
+		if yieldFn and yieldFn() then
+			stopWalking()
+			return false, true
+		end
+		local _, h, r = getChar()
+		if not r then break end
+		if (r.Position - lastFrame).Magnitude > 12 then break end   -- teleported/respawned: let caller replan
+		lastFrame = r.Position
+
+		local wp = points[idx]
+		Walker.goal = Vector3.new(wp.pos.X, r.Position.Y, wp.pos.Z)
+		local last = (idx == #points)
+
+		if flatDist(r.Position, wp.pos) <= (last and 0.8 or 1.5) then
+			if last then
+				stopWalking()
+				return flatDist(r.Position, finalPos) <= 1.8
+			end
+			idx = idx + 1
+			if points[idx].jump then h.Jump = true end
+			lastProgress = os.clock()
+		else
+			if (r.Position - lastPos).Magnitude >= 0.4 then
+				lastPos, lastProgress = r.Position, os.clock()
+			elseif os.clock() - lastProgress > Config.StuckSeconds then
+				nudges = nudges + 1
+				if nudges > Config.MaxNudges then break end
+				if h then h.Jump = true end
+				local flat = Vector3.new(wp.pos.X - r.Position.X, 0, wp.pos.Z - r.Position.Z)
+				if flat.Magnitude > 0.05 then
+					local side = Vector3.new(-flat.Unit.Z, 0, flat.Unit.X)
+					if nudges % 2 == 0 then side = -side end
+					Walker.sideDir, Walker.sideUntil = side, os.clock() + Config.NudgeSeconds
+				end
+				lastProgress = os.clock()
+			end
+		end
+		RunService.Heartbeat:Wait()
+	end
+	stopWalking()
+	return false
+end
+
+-- true when nothing solid is in the way at body height (walls/planters block it,
+-- a low ledge or step does not), so a plain walk + jump can get there
+local function straightClear(a, b)
+	local flat = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+	local dist = flat.Magnitude
+	if dist < 0.5 then return true end
+	local dir = flat.Unit
+	local right = Vector3.new(-dir.Z, 0, dir.X)
+	local params = rayParams()
+	for _, yOff in ipairs({ 0, 1.2 }) do
+		for _, lat in ipairs({ 0, 0.5, -0.5 }) do
+			local origin = Vector3.new(a.X, a.Y + yOff, a.Z) + right * lat
+			if Workspace:Raycast(origin, dir * dist, params) then return false end
+		end
+	end
+	return true
+end
+
+local function walkTo(pos, timeout, yieldFn)
+	local _, _, r = getChar()
+	if not r then return false end
+	if flatDist(r.Position, pos) <= 1.2 then return true end
+	local budget = timeout or Config.ApproachTimeout
+
+	if flatDist(r.Position, pos) <= 30 and straightClear(r.Position, pos) then
+		local ok, aborted = followRoute({ { pos = pos, jump = false } }, pos, math.min(budget, 10), yieldFn)
+		if ok then return true end
+		if aborted then return false, true end
+		if not State.Running then return false end
+	end
+
+	local route = getRoute(r.Position, pos)
+	if not route then warn("[PotatoFarm] Pathfinder returned no route to " .. tostring(pos) .. " - walking straight") end
+	if route then
+		local ok, aborted = followRoute(route, pos, budget, yieldFn)
+		if ok then return true end
+		if aborted then return false, true end
+	end
+	if not State.Running then return false end
+
+	-- failed leg: forget this route, recompute once from where we are now
+	local _, _, now = getChar()
+	if not now then return false end
+	RouteCache[routeKey(r.Position, pos)] = nil
+	local retry = getRoute(now.Position, pos, true)
+	if retry then
+		local ok, aborted = followRoute(retry, pos, math.max(4, budget * 0.6), yieldFn)
+		if ok then return true end
+		if aborted then return false, true end
+	end
+	if not State.Running then return false end
+
+	-- last resort: walk straight at it
+	return followRoute({ { pos = pos, jump = false } }, pos, 5, yieldFn)
+end
+
+local function inRange(spot)
+	local _, _, r = getChar()
+	if not r then return false end
+	return (r.Position - spot.part.Position).Magnitude <= Config.MaxInteractDist
+end
+
+-- returns ok, aborted
+local function approach(spot, yieldFn)
+	if inRange(spot) then return true end
+	State.Task = "Walking to " .. spot.label
+	local ok, aborted = walkTo(standPoint(spot), Config.ApproachTimeout, yieldFn)
+	if aborted then return false, true end
+	return inRange(spot) or ok
+end
+
+--// Prompts ---------------------------------------------------------
+local function firePrompt(prompt)
+	if not prompt or not prompt.Parent or not prompt.Enabled then return false end
+	if not pcall(function() prompt:InputHoldBegin() end) then return false end
+	task.wait(math.max(0.12, (prompt.HoldDuration or 0.5) + Config.HoldPad))
+	if prompt.Parent then pcall(function() prompt:InputHoldEnd() end) end
+	return true
+end
+
+--// Priority monitor -------------------------------------------------
+-- Reads every owned plant ~5x/second no matter what the farm is doing, so
+-- long actions (planting, filling, walking) can see "something needs water /
+-- is ripe" and step aside for it.
+local Monitor = { urgent = {}, ripe = {}, water = 0 }
+
+local function cool(spot, secs)
+	spot.rec.coolUntil = os.clock() + secs   -- back-off after a failed action (no tight retry loops)
+end
+
+local function anyIn(set, exceptKey)
+	for key in pairs(set) do
+		if key ~= exceptKey then return true end
+	end
+	return false
+end
+
+-- true when something more important than the current job is waiting.
+-- A plant that is itself under the water threshold is never interrupted.
+local function shouldYield(currentKey, currentWater)
+	if State.NoYield then return false end
+	if currentWater and currentWater < Config.WaterBelow then return false end
+	if Monitor.water > 0 and anyIn(Monitor.urgent, currentKey) then return true end
+	return anyIn(Monitor.ripe, currentKey)
+end
+
+local function monitorLoop()
+	while not State.Destroyed do
+		pcall(function()
+			local urgent, ripe = {}, {}
+			local now = os.clock()
+			for _, spot in ipairs(State.Slots) do
+				local info = readSpot(spot)
+				if isOwned(spot) and now >= (spot.rec.coolUntil or 0) then
+					if info.kind == "plant" and info.water ~= nil and info.water < Config.WaterBelow then
+						urgent[spot.key] = true
+					elseif info.kind == "ripe" then
+						ripe[spot.key] = true
+					end
+				end
+			end
+			Monitor.urgent, Monitor.ripe = urgent, ripe
+			Monitor.water = countTool("Water")
+		end)
+		task.wait(0.2)
+	end
+end
+
+--// Actions (each verifies by waiting for the state to change) ------
+-- Every action returns  ok, noCooldown.
+--   ok = it did what it was asked.
+--   noCooldown = a failure that is NOT worth backing off from (nothing to do,
+--   gave way to something more urgent, or made progress).
+-- force = true: bring a plant to 100%.  false: only when < WaterBelow.
+local function waterSpot(spot, force, info)
+	info = info or readSpot(spot)
+	if info.kind ~= "plant" or not isOwned(spot) then return false, true end
+	if not force and (info.water == nil or info.water >= Config.WaterBelow) then return false, true end
+	if countTool("Water") < 1 then return false, true end
+
+	spot.rec.needsFill = true   -- stays set until the plant really reaches 100%
+	local function yf() return shouldYield(spot.key, spot.rec.water) end
+
+	local ok, aborted = approach(spot, yf)
+	if not ok then return false, aborted end
+	if not equip("Water") then return false end   -- equipped once for the whole watering
+
+	local uses, stalled, progressed, yielded = 0, 0, false, false
+	while State.Running and uses < Config.MaxWaterUses do
+		local st = readSpot(spot)
+		if st.kind ~= "plant" then break end
+		local w = st.water or 0
+		if w >= Config.WaterDoneAt then break end
+		if not inRange(spot) then
+			local ok2, ab2 = approach(spot, yf)
+			if not ok2 then
+				yielded = ab2 or false
+				break
+			end
+		end
+		if not equip("Water") then break end   -- no-op while still held
+
+		State.Task = ("Watering %s (%d%%)"):format(spot.label, math.floor(w))
+		if not firePrompt(st.waterPrompt) then break end
+		uses = uses + 1
+
+		local moved = waitUntil(function()
+			return (readSpot(spot).water or 0) ~= w
+		end, Config.StateTimeout)
+		if moved then
+			stalled = 0
+			progressed = true
+		else
+			stalled = stalled + 1
+			if stalled >= 2 then break end
+		end
+		task.wait(Config.WaterGap)
+
+		-- let a more urgent plant / a ripe crop go first, then come back to finish this one
+		if shouldYield(spot.key, spot.rec.water) then
+			yielded = true
+			break
+		end
+	end
+
+	local reached = (readSpot(spot).water or 0) >= Config.WaterDoneAt
+	if reached then spot.rec.needsFill = nil end
+	return reached, (yielded or progressed)
+end
+
+local function placeSoil(spot, info)
+	info = info or readSpot(spot)
+	if info.kind ~= "empty" or countTool("Soil") < 1 then return false, true end
+	local ok, aborted = approach(spot, function() return shouldYield(nil) end)
+	if not ok then return false, aborted end
+	if not equip("Soil") then return false end
+
+	State.Task = "Placing soil on " .. spot.label
+	if not firePrompt(info.plantPrompt) then return false end
+	if waitUntil(function() return readSpot(spot).kind == "soil" end, Config.StateTimeout) then
+		claim(spot)
+		return true
+	end
+	return false
+end
+
+local function plantSeed(spot, info)
+	info = info or readSpot(spot)
+	if info.kind ~= "soil" then return false, true end
+	local seedName = bestSeed()
+	if not seedName then return false, true end
+	local ok, aborted = approach(spot, function() return shouldYield(nil) end)
+	if not ok then return false, aborted end
+	if not equip(seedName) then return false end
+
+	State.Task = "Planting " .. seedName .. " on " .. spot.label
+	if not firePrompt(info.plantPrompt) then return false end
+	local planted = waitUntil(function()
+		local k = readSpot(spot).kind
+		return k == "plant" or k == "ripe"
+	end, Config.StateTimeout)
+	if planted then
+		claim(spot)
+		spot.rec.seed = seedName
+		spot.rec.needsFill = true   -- new potato must be watered to 100%
+		return true
+	end
+	return false
+end
+
+local function harvestSpot(spot, info)
+	info = info or readSpot(spot)
+	if info.kind ~= "ripe" or not isOwned(spot) then return false, true end
+	-- harvest is only interrupted by a plant that is under the water threshold
+	local ok, aborted = approach(spot, function()
+		return Monitor.water > 0 and anyIn(Monitor.urgent, spot.key)
+	end)
+	if not ok then return false, aborted end
+
+	-- re-check right before acting: never harvest unless it is ripe *now*
+	local fresh = readSpot(spot)
+	if fresh.kind ~= "ripe" then return false, true end
+
+	State.Task = "Harvesting " .. spot.label
+	if not firePrompt(fresh.harvestPrompt) then return false end
+	if waitUntil(function() return readSpot(spot).kind ~= "ripe" end, Config.StateTimeout) then
+		release(spot)   -- spot is free for the next planting cycle
+		return true
+	end
+	return false
+end
+
+--// (4) Route-ordered task lists ------------------------------------
+-- fixed spot order, rotated so the first stop is the one nearest to us
+local function routeOrder(list)
+	if #list <= 1 then return list end
+	table.sort(list, function(a, b) return a.order < b.order end)
+	local _, _, r = getChar()
+	if not r then return list end
+	local startIdx, best = 1, math.huge
+	for i, spot in ipairs(list) do
+		local d = (standPoint(spot) - r.Position).Magnitude
+		if d < best then best, startIdx = d, i end
+	end
+	local out = {}
+	for k = 0, #list - 1 do out[#out + 1] = list[((startIdx - 1 + k) % #list) + 1] end
+	return out
+end
+
+local function goIdle()
+	local _, _, r = getChar()
+	if not r then return end
+	local idle = idlePoint()
+	if flatDist(idle, r.Position) > 2.2 then
+		State.Task = "Standing by near plots"
+		walkTo(idle, 12, function() return shouldYield(nil) end)
+	end
+end
+
+--// Farm tick -------------------------------------------------------
+-- Priority: 1) plants under 20%  2) ripe crops  3) finish filling to 100%
+--           4) plant on soil     5) soil + plant on empty spots
+-- Every step below re-checks the Monitor, so 1 and 2 always pre-empt 3-5.
+local function runOnce()
+	if not waitChar(3) then
+		State.Task = "Waiting for character"
+		return false
+	end
+	local spots = collectSpots()
+	if #spots == 0 then
+		State.Task = "Waiting for the plots"
+		return false
+	end
+	State.Slots = spots
+	precompute(spots)
+
+	-- (2) read every spot exactly once for this tick
+	local now = os.clock()
+	local urgent, ripe, fills, soilSpots, emptySpots, planted = {}, {}, {}, {}, {}, 0
+	local infos = {}
+	for _, spot in ipairs(spots) do
+		local info = readSpot(spot)
+		infos[spot] = info
+		local owned = isOwned(spot)
+		local cooling = now < (spot.rec.coolUntil or 0)
+		if owned and info.kind == "plant" then
+			planted = planted + 1
+			if not cooling and info.water ~= nil then
+				if info.water < Config.WaterBelow then
+					urgent[#urgent + 1] = spot
+				elseif spot.rec.needsFill and info.water < Config.WaterDoneAt then
+					fills[#fills + 1] = spot
+				end
+			end
+		elseif owned and info.kind == "ripe" then
+			planted = planted + 1
+			if not cooling then ripe[#ripe + 1] = spot end
+		elseif not cooling and info.kind == "soil" then
+			soilSpots[#soilSpots + 1] = spot
+		elseif not cooling and info.kind == "empty" then
+			emptySpots[#emptySpots + 1] = spot
+		end
+	end
+
+	local didWork = false
+	local function result(spot, ok, noCooldown, secs)
+		didWork = true
+		if not ok and not noCooldown then cool(spot, secs or 4) end
+	end
+
+	-- 1) plants under 20% first, whole route in one pass
+	if #urgent > 0 and countTool("Water") > 0 then
+		for _, spot in ipairs(routeOrder(urgent)) do
+			if not State.Running then return true end
+			if countTool("Water") < 1 then break end
+			local ok, nc = waterSpot(spot, false, infos[spot])
+			result(spot, ok, nc)
+		end
+		return true
+	end
+
+	-- 2) harvest ripe crops the moment they are ready
+	if #ripe > 0 then
+		for _, spot in ipairs(routeOrder(ripe)) do
+			if not State.Running then return true end
+			local ok, nc = harvestSpot(spot, infos[spot])
+			result(spot, ok, nc, 3)
+		end
+		return true
+	end
+
+	-- 3) finish watering new / refilled plants up to 100%
+	if #fills > 0 and countTool("Water") > 0 then
+		for _, spot in ipairs(routeOrder(fills)) do
+			if not State.Running then return true end
+			if shouldYield(nil) then return true end
+			if countTool("Water") < 1 then break end
+			local ok, nc = waterSpot(spot, true, infos[spot])
+			result(spot, ok, nc)
+		end
+		return true
+	end
+
+	-- 4) spots that already hold soil (need seed + water)
+	for _, spot in ipairs(routeOrder(soilSpots)) do
+		if not State.Running then return true end
+		if shouldYield(nil) then return true end
+		if not bestSeed() or countTool("Water") < 1 then break end
+		local ok, nc = plantSeed(spot, infos[spot])
+		result(spot, ok, nc)
+		if ok then waterSpot(spot, true) end
+	end
+
+	-- 5) empty spots (need soil + seed + water)
+	for _, spot in ipairs(routeOrder(emptySpots)) do
+		if not State.Running then return true end
+		if shouldYield(nil) then return true end
+		if countTool("Soil") < 1 or not bestSeed() or countTool("Water") < 1 then break end
+		local ok, nc = placeSoil(spot, infos[spot])
+		result(spot, ok, nc)
+		if ok then
+			local ok2, nc2 = plantSeed(spot)
+			if not ok2 and not nc2 then cool(spot, 4) end
+			if ok2 then waterSpot(spot, true) end
+		end
+	end
+	if didWork then return true end
+
+	-- nothing to do: stand near the plots
+	if #soilSpots + #emptySpots == 0 then
+		State.Task = "All potatoes watered"
+	else
+		State.Task = ("Waiting for supplies (soil %d, seeds %s, water %d)")
+			:format(countTool("Soil"), bestSeed() and "ok" or "0", countTool("Water"))
+	end
+	goIdle()
+	return false
+end
+
+--// Stay-on phase: keep every owned plant above 20% water, top them up to 100%,
+-- harvest each one the moment it is ripe, and return when none are left.
+local function maintain()
+	while State.Running and not State.Destroyed do
+		if not waitChar(3) then
+			State.Task = "Waiting for character"
+			task.wait(0.5)
+		else
+			local spots = collectSpots()
+			State.Slots = spots
+			local now = os.clock()
+			local remaining, lowest = 0, nil
+			local urgent, ripe, fills, infos = {}, {}, {}, {}
+			for _, spot in ipairs(spots) do
+				local info = readSpot(spot)
+				infos[spot] = info
+				if isOwned(spot) and (info.kind == "plant" or info.kind == "ripe") then
+					remaining = remaining + 1
+					local cooling = now < (spot.rec.coolUntil or 0)
+					if info.kind == "ripe" then
+						if not cooling then ripe[#ripe + 1] = spot end
+					elseif info.water ~= nil then
+						lowest = math.min(lowest or 100, info.water)
+						if not cooling then
+							if info.water < Config.WaterBelow then
+								urgent[#urgent + 1] = spot
+							elseif spot.rec.needsFill and info.water < Config.WaterDoneAt then
+								fills[#fills + 1] = spot
+							end
+						end
+					end
+				end
+			end
+
+			if remaining == 0 then return end   -- everything harvested
+
+			local didWork = false
+			local function result(spot, ok, noCooldown, secs)
+				didWork = true
+				if not ok and not noCooldown then cool(spot, secs or 4) end
+			end
+
+			if #urgent > 0 and countTool("Water") > 0 then
+				-- 1) anything under 20% gets water first
+				for _, spot in ipairs(routeOrder(urgent)) do
+					if not State.Running or countTool("Water") < 1 then break end
+					local ok, nc = waterSpot(spot, false, infos[spot])
+					result(spot, ok, nc)
+				end
+			elseif #ripe > 0 then
+				-- 2) harvest every ripe potato
+				for _, spot in ipairs(routeOrder(ripe)) do
+					if not State.Running then break end
+					local ok, nc = harvestSpot(spot, infos[spot])
+					result(spot, ok, nc, 3)
+				end
+			elseif #fills > 0 and countTool("Water") > 0 then
+				-- 3) top plants back up to 100%
+				for _, spot in ipairs(routeOrder(fills)) do
+					if not State.Running or shouldYield(nil) or countTool("Water") < 1 then break end
+					local ok, nc = waterSpot(spot, true, infos[spot])
+					result(spot, ok, nc)
+				end
+			end
+
+			if not didWork then
+				if (#urgent > 0) and countTool("Water") < 1 then
+					State.Task = "Out of water - plants need it!"
+				else
+					State.Task = ("Watching %d plants (lowest water %s%%)"):format(remaining, lowest and tostring(lowest) or "--")
+				end
+				task.wait(Config.MaintainTick)
+			end
+		end
+	end
+end
+
+--// Simple run: do the configured spots in order, stay on until all are harvested, then walk back and stop
+local function tryUpTo(n, fn)
+	for _ = 1, n do
+		if not State.Running then return false end
+		if fn() then return true end
+	end
+	return false
+end
+
+local function runPlan()
+	State.NoYield = true
+	if not waitChar(5) then
+		State.Task = "No character"
+		return
+	end
+	local startPos = State.StartPos
+	local spots = collectSpots()
+	if #spots == 0 then
+		State.Task = "Plots not found"
+		return
+	end
+	State.Slots = spots
+
+	-- match each configured position to the nearest real growing spot
+	local plan, used = {}, {}
+	for n, p in ipairs(Config.PlantSpots) do
+		local best, bestD
+		for _, s in ipairs(spots) do
+			local d = flatDist(s.part.Position, p)
+			if not used[s.key] and (not bestD or d < bestD) then best, bestD = s, d end
+		end
+		if best and bestD <= 6 then
+			used[best.key] = true
+			if bestD > 1.2 then   -- the position is where we stand, so stand exactly there
+				local fy = rayDown(p.X, p.Z, p.Y)
+				SpotStand[best.key] = Vector3.new(p.X, fy or p.Y, p.Z)
+			end
+			plan[#plan + 1] = best
+			print(("[PotatoFarm] position %d -> %s"):format(n, best.label))
+		else
+			warn(("[PotatoFarm] spot %d: no growing spot within 6 studs of %s"):format(n, tostring(p)))
+		end
+	end
+
+	local outOf
+	for i, spot in ipairs(plan) do
+		if not State.Running then return end
+		local info = readSpot(spot)
+		if info.kind == "empty" or info.kind == "soil" then
+			local needSoil = (info.kind == "empty")
+			if needSoil and countTool("Soil") < 1 then outOf = "soil" break end
+			if not bestSeed() then outOf = "seeds" break end
+			if countTool("Water") < 1 then outOf = "water" break end
+
+			State.Task = ("Spot %d/%d"):format(i, #plan)
+			local skip = false
+			if needSoil and not tryUpTo(3, function() return (placeSoil(spot)) end) then skip = true end
+			if not skip and not tryUpTo(3, function() return (plantSeed(spot)) end) then skip = true end
+			if not skip then
+				tryUpTo(3, function() return (waterSpot(spot, true)) end)
+			end
+		end
+	end
+	if not State.Running then return end
+
+	-- planting pass is done: stay on, water and harvest until nothing is left growing
+	State.NoYield = false
+	maintain()
+	if not State.Running then return end
+
+	State.Task = "All harvested - walking back"
+	if startPos then
+		if not walkTo(startPos, 25) and State.Running then walkTo(startPos, 15) end
+	end
+	stopWalking()
+	if State.Running then
+		State.Task = outOf and ("Finished (ran out of " .. outOf .. ")") or "Finished - all harvested"
+	end
+end
+
+local function farmLoop()
+	if Config.Mode == "once" then
+		local ok, err = pcall(runPlan)
+		if not ok then
+			State.Task = "Error: " .. tostring(err)
+			warn("[PotatoFarm] " .. tostring(err))
+		end
+		State.Running = false
+		State.NoYield = false
+		return
+	end
+	while State.Running and not State.Destroyed do
+		local ok, res = pcall(runOnce)
+		if not ok then
+			State.Task = "Error: " .. tostring(res)
+			warn("[PotatoFarm] " .. tostring(res))
+			task.wait(1.5)
+		elseif not res then
+			task.wait(Config.ScanSleep)   -- only sleep when idle; work ticks run back to back
+		else
+			RunService.Heartbeat:Wait()
+		end
+	end
+	State.Task = "Stopped"
+end
+
+--// GUI -------------------------------------------------------------
+local C = Config.Colors
+local UI = { root = nil, rows = {}, dragging = false, dragOffset = Vector2.zero, minimized = false }
+
+local function new(class, props)
+	local inst = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		if k ~= "Parent" then inst[k] = v end
+	end
+	if props and props.Parent then inst.Parent = props.Parent end
+	return inst
+end
+
+local function round(parent, radius)
+	new("UICorner", { CornerRadius = UDim.new(0, radius or 8), Parent = parent })
+end
+
+local function label(parent, text, size, color, pos)
+	return new("TextLabel", {
+		BackgroundTransparency = 1,
+		Text = text,
+		TextSize = size or 13,
+		Font = Enum.Font.GothamMedium,
+		TextColor3 = color or C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Position = pos or UDim2.new(0, 0, 0, 0),
+		Size = UDim2.new(1, 0, 1, 0),
+		Parent = parent,
+	})
+end
+
+local Farm
+
+local function refreshUI()
+	if not UI.root or not UI.root.Parent then return end
+	local running = State.Running
+	UI.start.Text = running and "STOP" or "START"
+	UI.start.BackgroundColor3 = running and C.bad or C.on
+	UI.status.Text = "Status: " .. (running and "Running" or "Stopped")
+	UI.task.Text = "Task: " .. (State.Task or "-")
+
+	local planted = 0
+	for _, spot in ipairs(State.Slots) do
+		local rec = State.Records[spot.key]
+		if rec and State.Claims[spot.key] and (rec.kind == "plant" or rec.kind == "ripe") then
+			planted = planted + 1
+		end
+	end
+	UI.planted.Text = ("Planted potatoes: %d"):format(planted)
+
+	for key, row in pairs(UI.rows) do
+		local rec = State.Records[key]
+		if rec then
+			local active = State.Claims[key] and (rec.kind == "plant" or rec.kind == "ripe")
+			local w = active and rec.water or nil
+			local v = w or 0
+			row.fill.Size = UDim2.new(math.clamp(v / 100, 0, 1), 0, 1, 0)
+			row.fill.BackgroundColor3 = (v >= Config.WaterBelow) and C.good or C.bad
+			row.text.Text = w and ("%d%%"):format(w) or "--"
+		end
+	end
+end
+
+local function ensureRows()
+	if not UI.rowsBox then return end
+	for idx, spot in ipairs(State.Slots) do
+		if not UI.rows[spot.key] then
+			local row = new("Frame", {
+				BackgroundColor3 = C.card,
+				BorderSizePixel = 0,
+				Position = UDim2.new(0, 0, 0, (idx - 1) * 28),
+				Size = UDim2.new(1, 0, 0, 24),
+				Parent = UI.rowsBox,
+			})
+			round(row, 6)
+			local name = label(row, spot.label, 12, C.text, UDim2.new(0, 8, 0, 0))
+			name.Size = UDim2.new(0, 50, 1, 0)
+			name.Font = Enum.Font.GothamBold
+			local bg = new("Frame", {
+				BackgroundColor3 = C.off,
+				BorderSizePixel = 0,
+				Position = UDim2.new(0, 62, 0.5, -4),
+				Size = UDim2.new(1, -118, 0, 8),
+				Parent = row,
+			})
+			round(bg, 4)
+			local fill = new("Frame", {
+				BackgroundColor3 = C.good,
+				BorderSizePixel = 0,
+				Size = UDim2.new(0, 0, 1, 0),
+				Parent = bg,
+			})
+			round(fill, 4)
+			local text = label(row, "--", 11, C.sub, UDim2.new(1, -48, 0, 0))
+			text.Size = UDim2.new(0, 40, 1, 0)
+			text.TextXAlignment = Enum.TextXAlignment.Right
+			UI.rows[spot.key] = { fill = fill, text = text }
+		end
+	end
+end
+
+local function setRunning(v)
+	if v then
+		if State.Running then return end
+		State.Running = true
+		State.Task = "Starting..."
+		local _, _, r0 = getChar()
+		State.StartPos = r0 and r0.Position or nil
+		task.spawn(farmLoop)
+	else
+		State.Running = false
+		stopWalking()
+		State.Task = "Stopped"
+	end
+	refreshUI()
+end
+
+local function destroy()
+	State.Destroyed = true
+	State.Running = false
+	stopWalking()
+	for _, c in ipairs(State.Connections) do pcall(function() c:Disconnect() end) end
+	State.Connections = {}
+	if UI.root then pcall(function() UI.root:Destroy() end) end
+	UI.root = nil
+	if genv.PotatoFarm == Farm then genv.PotatoFarm = nil end
+end
+
+local function buildUI()
+	local gui = new("ScreenGui", {
+		Name = "PotatoFarmUI",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		DisplayOrder = 500,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+	-- try each container until one accepts the GUI
+	local candidates = {
+		function() return gethui and gethui() end,
+		function() return game:GetService("CoreGui") end,
+		function() return LP:WaitForChild("PlayerGui", 10) end,
+	}
+	for _, get in ipairs(candidates) do
+		local okc, container = pcall(get)
+		if okc and container then
+			local okp = pcall(function() gui.Parent = container end)
+			if okp and gui.Parent == container then break end
+		end
+	end
+	if not gui.Parent then error("could not parent the GUI anywhere") end
+
+	local FULL_H = 292
+	local main = new("Frame", {
+		BackgroundColor3 = C.bg,
+		BorderSizePixel = 0,
+		Position = UDim2.new(0, 24, 0, 90),
+		Size = UDim2.new(0, 280, 0, FULL_H),
+		Parent = gui,
+	})
+	round(main, 10)
+
+	local header = new("Frame", {
+		BackgroundColor3 = C.header,
+		BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, 34),
+		Parent = main,
+	})
+	round(header, 10)
+	local title = label(header, "Potato Farm", 14, C.text, UDim2.new(0, 12, 0, 0))
+	title.Font = Enum.Font.GothamBold
+
+	local minBtn = new("TextButton", {
+		BackgroundTransparency = 1,
+		Text = "\u{2013}",
+		TextSize = 18,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = C.sub,
+		Position = UDim2.new(1, -34, 0, 0),
+		Size = UDim2.new(0, 28, 1, 0),
+		Parent = header,
+	})
+
+	local body = new("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0, 10, 0, 40),
+		Size = UDim2.new(1, -20, 1, -46),
+		Parent = main,
+	})
+
+	UI.start = new("TextButton", {
+		BackgroundColor3 = C.on,
+		BorderSizePixel = 0,
+		Text = "START",
+		TextSize = 13,
+		Font = Enum.Font.GothamBold,
+		TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.new(1, 0, 0, 28),
+		Parent = body,
+	})
+	round(UI.start, 6)
+
+	local card = new("Frame", {
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+		Position = UDim2.new(0, 0, 0, 34),
+		Size = UDim2.new(1, 0, 0, 66),
+		Parent = body,
+	})
+	round(card, 8)
+	UI.status = label(card, "Status: Stopped", 12, C.text, UDim2.new(0, 8, 0, 4))
+	UI.status.Size = UDim2.new(1, -16, 0, 18)
+	UI.task = label(card, "Task: -", 11, C.sub, UDim2.new(0, 8, 0, 22))
+	UI.task.Size = UDim2.new(1, -16, 0, 18)
+	UI.task.TextTruncate = Enum.TextTruncate.AtEnd
+	UI.planted = label(card, "Planted potatoes: 0", 11, C.sub, UDim2.new(0, 8, 0, 42))
+	UI.planted.Size = UDim2.new(1, -16, 0, 18)
+
+	UI.rowsBox = new("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0, 0, 0, 108),
+		Size = UDim2.new(1, 0, 1, -108),
+		Parent = body,
+	})
+
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			UI.dragging = true
+			UI.dragOffset = Vector2.new(input.Position.X, input.Position.Y) - main.AbsolutePosition
+		end
+	end)
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then UI.dragging = false end
+	end))
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not UI.dragging or input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+		local p = Vector2.new(input.Position.X, input.Position.Y) - UI.dragOffset
+		main.Position = UDim2.fromOffset(p.X, p.Y)
+	end))
+
+	minBtn.MouseButton1Click:Connect(function()
+		UI.minimized = not UI.minimized
+		body.Visible = not UI.minimized
+		main.Size = UDim2.new(0, 280, 0, UI.minimized and 34 or FULL_H)
+	end)
+	UI.start.MouseButton1Click:Connect(function() setRunning(not State.Running) end)
+
+	UI.root = gui
+	refreshUI()
+end
+
+--// Boot ------------------------------------------------------------
+Farm = {
+	state   = State,
+	config  = Config,
+	start   = function() setRunning(true) end,
+	stop    = function() setRunning(false) end,
+	toggle  = function() setRunning(not State.Running) end,
+	destroy = destroy,
+}
+genv.PotatoFarm = Farm
+
+local uiOk, uiErr = pcall(buildUI)
+if uiOk then
+	print("[PotatoFarm] UI ready")
+else
+	warn("[PotatoFarm] UI failed: " .. tostring(uiErr))
+end
+
+track(UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if input.KeyCode == Config.ToggleKey then setRunning(not State.Running) end
+end))
+
+-- (7) respawn: stop moving, drop routes and stand points, replan from scratch
+track(LP.CharacterAdded:Connect(function()
+	stopWalking()
+	RouteCache = {}
+	SpotStand = {}
+	Precomputed = false
+end))
+
+task.spawn(function()
+	waitChar(10)
+	State.Slots = collectSpots()
+	State.Task = "Ready - press START"
+	ensureRows()
+	refreshUI()
+end)
+
+task.spawn(monitorLoop)
+
+task.spawn(function()
+	while not State.Destroyed do
+		pcall(ensureRows)
+		local ok, err = pcall(refreshUI)
+		if not ok then warn("[PotatoFarm] ui: " .. tostring(err)) end
+		task.wait(Config.UiRefresh)
+	end
+end)
